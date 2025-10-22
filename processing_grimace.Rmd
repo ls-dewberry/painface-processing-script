@@ -1,0 +1,188 @@
+---
+title: "grimace processing"
+author: "LSD"
+date: "2024-06-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# import libraries
+
+```{r}
+library(readr)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+```
+
+# functions
+
+##process_grimace_data
+Usage
+    File Path: Replace "your_file.csv" with your actual CSV file path.
+    Confidence Threshold: Adjust confidence_threshold as needed.
+    AU Threshold: Adjust AU_threshold to set the minimum number of action units that must be scored in each frame
+    Time Range: Specify start and stop to filter the relevant timestamps.
+    
+    Key Points:
+    Import CSV File: Uses read_csv from the readr package for importing CSV files.
+    Timestamp Filtering: Assumes Timestamp(x) is the column for filtering time ranges.
+    Confidence Threshold: Each action unit's score is set to -1 if its confidence is below the given threshold.
+    Filtering by Number of Scored Action Units: Keeps rows where the number of action units not scored as -1 is greater than or equal to AU_threshold.
+    Plotting: Plots both individual action unit scores and the total score over time.
+    Statistics Calculation: Returns mean, number of frames, and standard deviation of the total score.
+```{r}
+# Define the function
+process_grimace_data <- function(file_path, confidence_threshold, AU_threshold, start, stop, plot=TRUE) {
+  
+  # Step 1: Import the CSV file
+  data <- tryCatch(
+    {
+      read_csv(file_path, show_col_types = FALSE) # Suppress column type messages
+    },
+    error = function(e) {
+      warning(paste("Error reading file:", file_path, ":", e$message))
+      return(NULL) # Return NULL if there's an error
+    }
+  )
+  
+  # Step 2: Filter rows between 'start' and 'stop' variables
+  tryCatch(
+    {
+  filtered_data <- data %>%
+    filter(`Timestamp(x)` >= start & `Timestamp(x)` <= stop)
+    },
+  error = function(e){
+    warning(paste("Error reading file:", file_path, ":", e$message))
+      return(NULL) # Return NULL if there's an error
+  }
+  )
+  
+  # Step 2.5: Set NA values to -1 in specific columns
+  action_units <- c('Orbital', 'Nose', 'Ears', 'Whiskers', 'Cheek')
+  filtered_data[, action_units][is.na(filtered_data[, action_units])] <- -1
+  
+  # Step 3: Apply confidence threshold
+  for (AU in action_units) {
+    confidence_col <- paste0("Confidence(", toupper(substring(AU, 1, 1)), tolower(substring(AU, 2)), ")") #the name of the confidence column in question
+    filtered_data[, confidence_col][is.na(filtered_data[, confidence_col])] <- -1 # if it's NA make it -1 instead
+    if (confidence_col %in% colnames(filtered_data)) {#this should always be true unless the formatting changes
+      filtered_data[[AU]] <- ifelse(filtered_data[[confidence_col]] < confidence_threshold, -1, filtered_data[[AU]])
+    } else {
+      warning(paste0("Column '", confidence_col, "' not found in the data. All values for '", AU, "' will be set to -1."))
+      filtered_data[[AU]] <- -1
+    }
+  }
+  
+  # Step 4: Filter rows by the number of scored action units
+  suppressWarnings({ #it gives a warning about making a new column here and idk the right way to address it.
+  scored_AUs <- filtered_data %>%
+    rowwise() %>%
+    mutate(scored_count = sum(c_across(all_of(action_units)) != -1))  %>%
+    filter(scored_count >= AU_threshold) %>%
+    ungroup()
+  })
+  scored_AUs$total_score <- rowSums(scored_AUs[action_units] * (scored_AUs[action_units] != -1), na.rm = TRUE)
+  
+  # Step 5: Plot the scores over time for each unit
+  if(plot==1){
+    plot_data <- scored_AUs %>%
+    dplyr::select('Timestamp(x)', all_of(action_units)) %>%
+    pivot_longer(cols = all_of(action_units), names_to = 'AU', values_to = 'score')
+  
+  p1<-ggplot(plot_data, aes(x = `Timestamp(x)`, y = score, color = AU)) +
+    geom_line() +
+    labs(title = 'Action Unit Scores Over Time', x = 'Timestamp', y = 'Score') +
+    theme_minimal() +
+    scale_y_continuous(breaks = seq(-1, max(plot_data$score, na.rm = TRUE), 1))
+  print(p1)
+  # Plot total score over time
+  p2<-ggplot(scored_AUs, aes(x = `Timestamp(x)`, y = total_score)) +
+    geom_line() +
+    labs(title = 'Total Grimace Score Over Time', x = 'Timestamp', y = 'Total Score') +
+    theme_minimal()
+  print(p2)
+  }
+  # Step 6: Return statistics
+  mean_total_score <- mean(scored_AUs$total_score, na.rm = TRUE)
+  num_frames_scored <- nrow(scored_AUs)
+  std_dev <- sd(scored_AUs$total_score, na.rm = TRUE)
+  
+  return(list(mean_total_score = mean_total_score,
+              num_frames_scored = num_frames_scored,
+              standard_deviation = std_dev))
+}
+
+# Example usage (replace 'your_file.csv' with the actual file path):
+# result <- process_grimace_data("your_file.csv", confidence_threshold = 0.9, AU_threshold = 4, start=0, stop=300)
+```
+
+## process_grimace_batch
+```{r}
+# Define the function for processing multiple files
+process_grimace_batch <- function(folder_path, confidence_threshold, AU_threshold, start, stop, plot = FALSE) {
+  # Get list of CSV files in the folder
+  file_list <- list.files(path = folder_path, pattern = "\\.csv$", full.names = TRUE)
+  
+  # Initialize a dataframe to store results
+  results <- data.frame(
+    File = character(),
+    MeanTotalScore = numeric(),
+    NumFramesScored = numeric(),
+    StdDev = numeric(),
+    stringsAsFactors = FALSE
+  )
+  
+  # Loop through each file and process it
+  for (file in file_list) {
+    cat("Processing:", file, "\n")  # Print the file being processed
+    result <- tryCatch(
+      {
+        process_grimace_data(file, confidence_threshold, AU_threshold, start, stop, plot)
+      },
+      error = function(e) {
+        warning(paste("Error processing file:", file, ":", e$message))
+        return(NULL)
+      }
+    )
+    
+    if (!is.null(result)) {
+      results <- rbind(results, data.frame(
+        File = basename(file),
+        MeanTotalScore = result$mean_total_score,
+        NumFramesScored = result$num_frames_scored,
+        StdDev = result$standard_deviation,
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+  
+  return(results)
+}
+
+# Example usage (replace 'your_folder' with the actual folder path):
+# summary_df <- process_grimace_batch("your_folder", confidence_threshold = 0.8, AU_threshold = 3, start = 0, stop = 300, plot = FALSE)
+
+```
+
+
+# processing - 1 file
+```{r}
+result <- process_grimace_data("C:/Users/savan/Downloads/2025-02-10_andrea.nackley_1715849_376_post_really.MP4_1dfbaa0e-5ea5-444a-bbd2-b813e5299bf8.csv", confidence_threshold = 0.95, AU_threshold = 4, start=0, stop=300)
+```
+
+# processing - batch
+```{r}
+summary_df <- process_grimace_batch("C:/Users/savan/OneDrive - Duke University/myNackleyLab/IBS/aceticAcidPilotAva", 
+                                    confidence_threshold = 0.9, 
+                                    AU_threshold = 4, 
+                                    start = 0, stop = 300, 
+                                    plot = FALSE)
+#save(summary_df, file = "C:/Users/savan/Downloads/yiling grimace/Male Baseline/grimace_male_baseline_summary_df.RData")
+write.csv(summary_df, file = "C:/Users/savan/OneDrive - Duke University/myNackleyLab/IBS/aceticAcidPilotAva/minutes0to5.csv", row.names = FALSE)
+```
+
+
